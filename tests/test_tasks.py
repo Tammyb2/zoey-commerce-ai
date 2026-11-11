@@ -3,6 +3,8 @@ import pytest
 
 import app.tasks.tasks as tasks_module
 
+from contextlib import contextmanager
+import pytest
 
 CUSTOMER_PHONE = "2348012345678"
 MESSAGE_ID = "wamid.TEST001"
@@ -418,3 +420,16 @@ def test_send_failure_does_not_mark_message_as_sent(monkeypatch):
 
     with pytest.raises(RuntimeError, match="WhatsApp sending failed"):
         tasks_module.process_whatsapp_message(valid_payload()) # type: ignore
+
+@pytest.fixture(autouse=True)
+def mock_customer_conversation_lock(monkeypatch):
+
+    @contextmanager
+    def fake_lock(customer_phone):
+        yield
+
+    monkeypatch.setattr(
+        tasks_module,
+        "customer_conversation_lock",
+        fake_lock,
+    )
