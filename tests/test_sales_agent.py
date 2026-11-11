@@ -11,7 +11,7 @@ class FakeModel:
         self.responses = [
             SimpleNamespace(content="greeting"),
             SimpleNamespace(
-                content="Hello! 👋 How can I help you today?"
+                content="Hello! How can I help you today?"
             ),
         ]
 
@@ -34,4 +34,4 @@ async def test_run_sales_agent(monkeypatch):
     )
 
     assert result["intent"] == "greeting"
-    assert result["response"] == "Hello! 👋 How can I help you today?"
+    assert result["response"] == "Hello! How can I help you today?"

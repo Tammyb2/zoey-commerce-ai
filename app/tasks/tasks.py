@@ -1,10 +1,25 @@
-from app.agents.sales_agent import (run_sales_agent, ConversationMessage)
-from app.memory.redis_memory import get_conversation, save_conversation
-from app.tasks.celery_worker import celery_app
-from app.utils.logger import logger
 
 import asyncio
+from typing import Any
 
+from app.agents.sales_agent import (
+    run_sales_agent,
+    ConversationMessage,
+)
+from app.memory.redis_memory import (
+    get_conversation,
+    customer_conversation_lock,
+)
+from app.memory.idempotency import (
+    claim_incoming_message,
+    prepare_message,
+    mark_message_sending,
+    mark_message_sent,
+    release_message_claim,
+    get_message_status,
+)
+from app.tasks.celery_worker import celery_app
+from app.utils.logger import logger
 from app.services.whatsapp import send_whatsapp_text_message
 
 
@@ -15,138 +30,189 @@ from app.services.whatsapp import send_whatsapp_text_message
     retry_backoff=True,
     retry_kwargs={"max_retries": 3},
 )
-def process_whatsapp_message(
-    self,
-    payload: dict,
-):
-    """
-    Background task for processing WhatsApp messages.
-
-    The task:
-    1. Receives a normalized customer message.
-    2. Loads the customer's conversation history.
-    3. Sends the message to the Sales Agent.
-    4. Saves the updated conversation.
-    5. Returns the generated response.
-    """
+def process_whatsapp_message(self, payload: dict[str, Any]):
+    task_id = str(self.request.id or "direct-call")
 
     logger.info(
         "processing_whatsapp_message",
-        task_id=self.request.id,
+        task_id=task_id,
     )
 
-
-    # --------------------------------------------------
-    # 1. Extract customer information
-    # --------------------------------------------------
-
-    customer_phone = payload.get(
-        "customer_phone"
-    )
-
-    message = payload.get(
-        "message"
-    )
+    customer_phone = payload.get("customer_phone")
+    message = payload.get("message")
+    message_id = payload.get("message_id")
 
     if not customer_phone:
-        raise ValueError(
-            "customer_phone is required"
-        )
+        raise ValueError("customer_phone is required")
 
     if not message:
-        raise ValueError(
-            "message is required"
-        )
+        raise ValueError("message is required")
+
+    if not message_id:
+        raise ValueError("message_id is required")
 
     logger.info(
         "customer_message_extracted",
-        task_id=self.request.id,
+        task_id=task_id,
         customer_phone=customer_phone,
+        message_id=message_id,
     )
 
-    # --------------------------------------------------
-    # 2. Load conversation history
-    # --------------------------------------------------
+    # Serialize processing for this customer.
+    # Different customers can still be processed concurrently.
+    with customer_conversation_lock(customer_phone):
 
-    conversation_history = get_conversation(
-        customer_phone
-    )
+        claim_status = claim_incoming_message(
+            message_id=message_id,
+            task_id=task_id,
+        )
 
-    logger.info(
-        "conversation_history_loaded",
-        task_id=self.request.id,
-        customer_phone=customer_phone,
-        message_count=len(conversation_history),
-    )
+        if claim_status in (
+            "already_sent",
+            "duplicate",
+            "sending_uncertain",
+        ):
+            logger.info(
+                "whatsapp_message_not_reprocessed",
+                task_id=task_id,
+                message_id=message_id,
+                claim_status=claim_status,
+            )
 
-    # --------------------------------------------------
-    # 3. Run the Sales Agent
-    # --------------------------------------------------
+            return {
+                "status": claim_status,
+                "task_id": task_id,
+                "message_id": message_id,
+                "customer_phone": customer_phone,
+            }
 
-    result = run_sales_agent_sync(
-        customer_phone=customer_phone,
-        message=message,
-        conversation_history=conversation_history,
-    )
+        if claim_status == "prepared":
+            message_record = get_message_status(message_id)
 
-    response = result["response"]
+            if (
+                not message_record
+                or not message_record.get("response")
+            ):
+                raise RuntimeError(
+                    "Prepared WhatsApp message has no cached response"
+                )
 
-    # --------------------------------------------------
-    # 4. Add the new messages to conversation history
-    # --------------------------------------------------
+            response = message_record["response"]
+            intent = message_record.get("intent") or None
 
-    conversation_history.extend(
-        [
-            {
-                "role": "customer",
-                "content": message,
-            },
-            {
-                "role": "assistant",
-                "content": response,
-            },
-        ]
-    )
+            logger.info(
+                "cached_sales_agent_response_reused",
+                task_id=task_id,
+                message_id=message_id,
+            )
 
-    # --------------------------------------------------
-    # 5. Save updated conversation before attempting delivery
-    # --------------------------------------------------
+        elif claim_status == "claimed":
+            try:
+                conversation_history = get_conversation(
+                    customer_phone
+                )
 
-    save_conversation(
-        customer_phone,
-        conversation_history,
-    )
+                result = run_sales_agent_sync(
+                    customer_phone=customer_phone,
+                    message=message,
+                    conversation_history=conversation_history,
+                )
 
-    logger.info(
-        "conversation saved",
-        task_id=self.request.id,
-        customer_phone=customer_phone,
-    )
+                response = result["response"]
+                intent = result.get("intent")
 
-    # Meta expects the recipient number with country code without the leading plus sign.
-    recipient_phone = customer_phone.removeprefix("+")
+                updated_conversation = conversation_history.copy()
 
-    # Send the Sale's Agent's response to the customer.
-    whatsapp_message_id = send_whatsapp_text_message(recipient_phone=recipient_phone,
-                                                     message=response)
+                updated_conversation.extend(
+                    [
+                        {
+                            "role": "customer",
+                            "content": message,
+                        },
+                        {
+                            "role": "assistant",
+                            "content": response,
+                        },
+                    ]
+                )
 
-    logger.info("whatsapp_reply_sent",
-                task_id=self.request.id,
-                customer_phone=customer_phone,
-                whatsapp_message_id=whatsapp_message_id)
+                prepared = prepare_message(
+                    message_id=message_id,
+                    task_id=task_id,
+                    customer_phone=customer_phone,
+                    conversation=updated_conversation,
+                    response=response,
+                    intent=intent,
+                )
 
-    # --------------------------------------------------
-    # 6. Return result
-    # --------------------------------------------------
+                if not prepared:
+                    raise RuntimeError(
+                        "Could not prepare incoming WhatsApp message"
+                    )
 
-    return {
-        "status": "processed",
-        "task_id": self.request.id,
-        "customer_phone": customer_phone,
-        "intent": result.get("intent"),
-        "response": response,
-        "whatsapp_message_id": whatsapp_message_id,
-    }
+                logger.info(
+                    "whatsapp_message_prepared",
+                    task_id=task_id,
+                    message_id=message_id,
+                )
+
+            except Exception:
+                release_message_claim(
+                    message_id=message_id,
+                    task_id=task_id,
+                )
+                raise
+
+        else:
+            raise RuntimeError(
+                f"Unexpected message claim status: {claim_status}"
+            )
+
+        sending_started = mark_message_sending(
+            message_id=message_id,
+            task_id=task_id,
+        )
+
+        if not sending_started:
+            raise RuntimeError(
+                "Could not mark WhatsApp message as sending"
+            )
+
+        recipient_phone = customer_phone.removeprefix("+")
+
+        whatsapp_message_id = send_whatsapp_text_message(
+            recipient_phone=recipient_phone,
+            message=response,
+        )
+
+        marked_sent = mark_message_sent(
+            message_id=message_id,
+            task_id=task_id,
+            whatsapp_message_id=whatsapp_message_id,
+        )
+
+        if not marked_sent:
+            raise RuntimeError(
+                "WhatsApp was accepted by Meta, but the Redis "
+                "message status could not be updated"
+            )
+
+        logger.info(
+            "whatsapp_reply_sent",
+            task_id=task_id,
+            customer_phone=customer_phone,
+            message_id=message_id,
+            whatsapp_message_id=whatsapp_message_id,
+        )
+
+        return {
+            "status": "processed",
+            "task_id": task_id,
+            "customer_phone": customer_phone,
+            "intent": intent,
+            "response": response,
+            "whatsapp_message_id": whatsapp_message_id,
+        }
 
 
 def run_sales_agent_sync(
@@ -154,10 +220,6 @@ def run_sales_agent_sync(
     message: str,
     conversation_history: list[ConversationMessage],
 ):
-    """
-    Run the asynchronous Sales Agent from a
-    synchronous Celery worker.
-    """
     return asyncio.run(
         run_sales_agent(
             customer_phone=customer_phone,
