@@ -10,6 +10,8 @@ env/
 
 # Environment
 .env
+.env.*
+!.env.example
 
 # Testing
 .pytest_cache/
@@ -27,5 +29,7 @@ Thumbs.db
 # Logs
 *.log
 
-# Local SQLite database
-zoey_catalog.db
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
