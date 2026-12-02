@@ -26,3 +26,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local SQLite database
+zoey_catalog.db
