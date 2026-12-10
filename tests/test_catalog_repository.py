@@ -95,6 +95,99 @@ def sample_product(db_session):
     return product
 
 
+@pytest.fixture
+def search_catalog(db_session):
+    """Create several products and variants for search tests."""
+
+    dresses_category = ProductCategory(
+        name="Girls Dresses",
+        slug="girls-dresses",
+    )
+
+    tops_category = ProductCategory(
+        name="Girls Tops",
+        slug="girls-tops",
+    )
+
+    shorts_category = ProductCategory(
+        name="Boys Shorts",
+        slug="boys-shorts",
+    )
+
+    floral_dress = Product(
+        name="Floral Summer Dress",
+        slug="floral-summer-dress",
+        brand="Zoey Bambini",
+        description="A colourful summer dress with floral print.",
+        categories=[dresses_category],
+        variants=[
+            ProductVariant(
+                sku="ZB-DRESS-PINK-4",
+                size="4 years",
+                colour="Pink",
+                price=Decimal("25000.00"),
+                stock_quantity=12,
+            ),
+            ProductVariant(
+                sku="ZB-DRESS-BLUE-6",
+                size="6 years",
+                colour="Blue",
+                price=Decimal("30000.00"),
+                stock_quantity=5,
+            ),
+        ],
+    )
+
+    cotton_tshirt = Product(
+        name="Cotton T-Shirt",
+        slug="cotton-t-shirt",
+        brand="Zoey Bambini",
+        description="A soft cotton everyday t-shirt.",
+        categories=[tops_category],
+        variants=[
+            ProductVariant(
+                sku="ZB-TSHIRT-WHITE-4",
+                size="4 years",
+                colour="White",
+                price=Decimal("12000.00"),
+                stock_quantity=20,
+            ),
+        ],
+    )
+
+    denim_shorts = Product(
+        name="Denim Shorts",
+        slug="denim-shorts",
+        brand="Zoey Bambini",
+        description="Comfortable blue denim shorts.",
+        categories=[shorts_category],
+        variants=[
+            ProductVariant(
+                sku="ZB-SHORTS-BLUE-6",
+                size="6 years",
+                colour="Blue",
+                price=Decimal("18000.00"),
+                stock_quantity=0,
+            ),
+        ],
+    )
+
+    products = [
+        floral_dress,
+        cotton_tshirt,
+        denim_shorts,
+    ]
+
+    db_session.add_all(products)
+    db_session.commit()
+
+    return {
+        "floral_dress": floral_dress,
+        "cotton_tshirt": cotton_tshirt,
+        "denim_shorts": denim_shorts,
+    }
+
+
 def test_create_product(repository, db_session):
     product = Product(
         name="Cotton T-Shirt",
@@ -241,3 +334,250 @@ def test_delete_product_not_found(repository):
     deleted = repository.delete_product(99999)
 
     assert deleted is False
+
+
+def test_search_products_by_keyword(
+    repository,
+    search_catalog,
+):
+    products = repository.search_products(
+        keyword="floral",
+        category=None,
+        size=None,
+        colour=None,
+    )
+
+    assert len(products) == 1
+    assert products[0].name == "Floral Summer Dress"
+
+
+def test_search_products_by_category(
+    repository,
+    search_catalog,
+):
+    products = repository.search_products(
+        keyword=None,
+        category="Girls Dresses",
+        size=None,
+        colour=None,
+    )
+
+    assert len(products) == 1
+    assert products[0].name == "Floral Summer Dress"
+
+
+
+def test_search_products_by_size(
+    repository,
+    search_catalog,
+):
+    products = repository.search_products(
+        keyword=None,
+        category=None,
+        size="4 years",
+        colour=None,
+    )
+
+    assert len(products) == 2
+    assert all(
+        variant.size == "4 years"
+        for product in products
+        for variant in product.variants
+    )
+
+
+def test_search_products_by_colour(
+    repository,
+    search_catalog,
+):
+    products = repository.search_products(
+        keyword=None,
+        category=None,
+        size=None,
+        colour="pink",
+    )
+
+    assert len(products) == 1
+    assert products[0].name == "Floral Summer Dress"
+    assert products[0].variants[0].colour == "Pink"
+
+
+def test_search_products_by_minimum_price(
+    repository,
+    search_catalog,
+):
+    products = repository.search_products(
+        keyword=None,
+        category=None,
+        size=None,
+        colour=None,
+        min_price=Decimal("20000.00"),
+    )
+
+    assert len(products) == 1
+    assert products[0].name == "Floral Summer Dress"
+
+
+def test_search_products_by_maximum_price(
+    repository,
+    search_catalog,
+):
+    products = repository.search_products(
+        keyword=None,
+        category=None,
+        size=None,
+        colour=None,
+        max_price=Decimal("20000.00"),
+        in_stock_only=False
+    )
+
+    assert len(products) == 2
+    assert all(
+        variant.price <= Decimal("20000.00")
+        for product in products
+        for variant in product.variants
+    )
+
+
+def test_search_products_excludes_out_of_stock_variants_by_default(
+    repository,
+    search_catalog,
+):
+    products = repository.search_products(
+        keyword=None,
+        category=None,
+        size=None,
+        colour=None,
+    )
+
+    product_names = [product.name for product in products]
+
+    assert "Denim Shorts" not in product_names
+
+    for product in products:
+        assert all(
+            variant.stock_quantity > 0
+            for variant in product.variants
+        )
+
+
+def test_search_products_includes_out_of_stock_variants_when_requested(
+    repository,
+    search_catalog,
+):
+    products = repository.search_products(
+        keyword=None,
+        category=None,
+        size=None,
+        colour=None,
+        in_stock_only=False,
+    )
+
+    product_names = [product.name for product in products]
+
+    assert "Denim Shorts" in product_names
+
+def test_search_products_requires_all_variant_filters_to_match_same_variant(
+    repository,
+    search_catalog,
+):
+    products = repository.search_products(
+        keyword=None,
+        category=None,
+        size="6 years",
+        colour="pink",
+    )
+
+    assert len(products) == 0
+
+def test_search_products_excludes_inactive_products(
+    repository,
+    db_session,
+    search_catalog,
+):
+    inactive_product = Product(
+        name="Inactive Party Dress",
+        slug="inactive-party-dress",
+        is_active=False,
+        variants=[
+            ProductVariant(
+                sku="ZB-INACTIVE-001",
+                size="4 years",
+                colour="Pink",
+                price=Decimal("20000.00"),
+                stock_quantity=10,
+            )
+        ],
+    )
+
+    db_session.add(inactive_product)
+    db_session.commit()
+
+    products = repository.search_products(
+        keyword=None,
+        category=None,
+        size=None,
+        colour=None,
+    )
+
+    product_names = [product.name for product in products]
+
+    assert "Inactive Party Dress" not in product_names
+
+
+def test_search_products_excludes_inactive_variants(
+    repository,
+    db_session,
+    search_catalog,
+):
+    floral_dress = search_catalog["floral_dress"]
+
+    floral_dress.variants[0].is_active = False
+    db_session.commit()
+
+    products = repository.search_products(
+        keyword="floral",
+        category=None,
+        size=None,
+        colour=None,
+    )
+
+    assert len(products) == 1
+
+    assert all(
+        variant.is_active
+        for product in products
+        for variant in product.variants
+    )
+
+    assert all(
+        variant.sku != "ZB-DRESS-PINK-4"
+        for product in products
+        for variant in product.variants
+    )
+
+def test_search_products_supports_pagination(
+    repository,
+    search_catalog,
+):
+    first_page = repository.search_products(
+        keyword=None,
+        category=None,
+        size=None,
+        colour=None,
+        offset=0,
+        limit=1,
+    )
+
+    second_page = repository.search_products(
+        keyword=None,
+        category=None,
+        size=None,
+        colour=None,
+        offset=1,
+        limit=1,
+    )
+
+    assert len(first_page) == 1
+    assert len(second_page) == 1
+    assert first_page[0].id != second_page[0].id

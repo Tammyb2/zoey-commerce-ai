@@ -1,7 +1,10 @@
-from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from decimal import Decimal
 
-from app.catalog.models import Product, ProductVariant
+from sqlalchemy import select, and_, or_
+from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.sql.elements import ColumnElement
+
+from app.catalog.models import Product, ProductVariant, ProductCategory
 
 
 class CatalogRepository:
@@ -85,6 +88,81 @@ class CatalogRepository:
             statement = statement.where(Product.is_active.is_(True))
 
         return list(self.db.scalars(statement).all())
+
+    def search_products(self,
+                        keyword: str | None,
+                        category: str | None,
+                        size: str | None,
+                        colour: str | None,
+                        min_price: Decimal | None = None,
+                        max_price: Decimal | None = None,
+                        in_stock_only: bool = True,
+                        offset: int = 0,
+                        limit: int = 20) -> list[Product]:
+        """Search active products using products and variants filter."""
+
+        # Start by requiring the main product to be active.
+        conditions: list[ColumnElement[bool]] = [Product.is_active.is_(True)]
+
+        # Search the product name or description.
+        if keyword and keyword.strip():
+            search_term = f"%{keyword.strip()}%"
+
+            conditions.append(or_(Product.name.ilike(search_term),
+                                  Product.description.ilike(search_term)))
+
+        # Search products belonging to the requested category.
+        if category and category.strip():
+            category_term = f"%{category.strip()}%"
+
+            conditions.append(Product.categories.any(
+                ProductCategory.name.ilike(category_term)))
+
+        # Build conditions that must match the same variant.
+        variant_conditions: list[ColumnElement[bool]] = [ProductVariant.is_active.is_(True)]
+
+        if size and size.strip():
+            variant_conditions.append(ProductVariant.size == size.strip())
+
+        if colour and colour.strip():
+            variant_conditions.append(ProductVariant.colour.ilike(f"%{colour.strip()}%"))
+
+        if min_price is not None:
+            variant_conditions.append(ProductVariant.price >= min_price)
+
+        if max_price is not None:
+            variant_conditions.append(ProductVariant.price <= max_price)
+
+        if in_stock_only:
+            variant_conditions.append(ProductVariant.stock_quantity > 0)
+
+
+        # A product must have at least one matching variant.
+        conditions.append(Product.variants.any(and_(*variant_conditions)))
+
+        # Build the final Database query.
+        statement = (
+        select(Product)
+        .where(*conditions)
+        .options(
+            selectinload(
+                Product.variants.and_(
+                    and_(*variant_conditions)
+                )
+            ),
+            selectinload(Product.categories),
+            selectinload(Product.images),
+        )
+        .execution_options(populate_existing=True)
+        .order_by(Product.name.asc(), Product.id.asc())
+        .offset(offset)
+        .limit(limit))
+
+        return list(self.db.scalars(statement).all())
+
+
+
+
 
     def update_product(
         self,
